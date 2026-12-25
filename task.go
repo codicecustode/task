@@ -283,6 +283,11 @@ func (e *Executor) RunTask(ctx context.Context, call *Call) error {
 				return err
 			}
 		}
+		if len(t.Generates) > 0 {
+			if err := e.fingerprinter().RecordOutputs(t); err != nil {
+				e.Logger.VerboseErrf(logger.Yellow, "task: error recording outputs: %v\n", err)
+			}
+		}
 		e.Logger.VerboseErrf(logger.Magenta, "task: %q finished\n", call.Task)
 		return nil
 	}); err != nil {

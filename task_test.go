@@ -3694,3 +3694,39 @@ func enableExperimentForTest(t *testing.T, e *experiments.Experiment, val int) {
 	}
 	t.Cleanup(func() { *e = prev })
 }
+
+func TestTimestampMissingGlobOutput(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "Taskfile.yml"), []byte(`version: '3'
+tasks:
+  build:
+    method: timestamp
+    sources: [Taskfile.yml]
+    generates: ['*.out']
+    cmds:
+      - echo built >> runs
+      - echo a > a.out
+      - echo b > b.out
+`), 0o600))
+
+	run := func(wantBuilds int) {
+		t.Helper()
+		e := task.NewExecutor(task.WithDir(dir))
+		require.NoError(t, e.Setup())
+		require.NoError(t, e.Run(t.Context(), &task.Call{Task: "build"}))
+		runs, err := os.ReadFile(filepath.Join(dir, "runs"))
+		require.NoError(t, err)
+		require.Equal(t, wantBuilds, strings.Count(string(runs), "built"))
+	}
+
+	run(1)
+	run(1)
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "extra.out"), nil, 0o600))
+	run(1)
+	require.NoError(t, os.Remove(filepath.Join(dir, "a.out")))
+	run(2)
+	require.FileExists(t, filepath.Join(dir, "a.out"))
+	run(2)
+}
