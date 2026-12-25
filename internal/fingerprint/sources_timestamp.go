@@ -1,9 +1,14 @@
 package fingerprint
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
+	"strings"
 	"time"
+
+	"github.com/zeebo/xxh3"
 
 	"github.com/go-task/task/v3/taskfile/ast"
 )
@@ -56,6 +61,9 @@ func (checker *TimestampChecker) IsUpToDate(t *ast.Task) (bool, error) {
 
 	generates, err := Globs(t.Dir, t.Generates, t.ShouldUseGitignore())
 	if err != nil {
+		return false, nil
+	}
+	if hasOutputGlob(t) && !outputsPresent(outputListPath(checker.tempDir, t), generates) {
 		return false, nil
 	}
 
@@ -163,11 +171,87 @@ func anyFileNewerThan(files []string, givenTime time.Time) (bool, error) {
 	return false, nil
 }
 
-// OnError implements the Checker interface
-func (*TimestampChecker) OnError(t *ast.Task) error {
+// OnError invalidates the snapshot even if a failed command left fresh outputs.
+func (checker *TimestampChecker) OnError(t *ast.Task) error {
+	if !checker.dry && len(t.Sources) > 0 && hasOutputGlob(t) {
+		return writeOutputList(outputListPath(checker.tempDir, t), "")
+	}
 	return nil
 }
 
 func (checker *TimestampChecker) timestampFilePath(t *ast.Task) string {
 	return filepath.Join(checker.tempDir, "timestamp", normalizeFilename(t.Task))
+}
+
+func hasOutputGlob(t *ast.Task) bool {
+	for _, g := range t.Generates {
+		if !g.Negate && strings.ContainsAny(g.Glob, "*?[") {
+			return true
+		}
+	}
+	return false
+}
+
+// RecordOutputs saves the final matches separately so it never advances the timestamp.
+func (f *Fingerprinter) RecordOutputs(t *ast.Task) error {
+	if f.dry || len(t.Sources) == 0 || f.Kind(t) != "timestamp" || !hasOutputGlob(t) {
+		return nil
+	}
+	files, err := Globs(t.Dir, t.Generates, t.ShouldUseGitignore())
+	if err != nil {
+		return err
+	}
+	// NUL cannot occur in a filename. A terminator distinguishes an empty
+	// set of matches from the zero-byte marker left by a failed run.
+	return writeOutputList(outputListPath(f.tempDir, t), strings.Join(files, "\x00")+"\x00")
+}
+
+func outputsPresent(path string, current []string) bool {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		// Existing builds without a snapshot still use the usual timestamp check.
+		return os.IsNotExist(err)
+	}
+	if len(data) == 0 || data[len(data)-1] != 0 {
+		return false
+	}
+	// Globs sorts the paths. Only missing matches matter, not new ones.
+	for file := range strings.SplitSeq(string(data), "\x00") {
+		if file != "" {
+			if _, found := slices.BinarySearch(current, file); !found {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+func writeOutputList(path, data string) error {
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		return err
+	}
+	// Concurrent runs must never see a partially written list.
+	tmp, err := os.CreateTemp(filepath.Dir(path), ".outputs-*")
+	if err != nil {
+		return err
+	}
+	defer os.Remove(tmp.Name())
+	_, err = tmp.WriteString(data)
+	if closeErr := tmp.Close(); err == nil {
+		err = closeErr
+	}
+	if err != nil {
+		return err
+	}
+	return os.Rename(tmp.Name(), path)
+}
+
+func outputListPath(tempDir string, t *ast.Task) string {
+	// The same task can run with different directories or templated patterns.
+	h := xxh3.New()
+	fmt.Fprintf(h, "%s\x00%s\x00%t", t.Task, t.Dir, t.ShouldUseGitignore())
+	for _, g := range t.Generates {
+		fmt.Fprintf(h, "\x00%t:%s", g.Negate, g.Glob)
+	}
+	return filepath.Join(tempDir, "outputs", fmt.Sprintf("%x", h.Sum64()))
 }

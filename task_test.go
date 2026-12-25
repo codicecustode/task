@@ -3756,3 +3756,85 @@ func enableExperimentForTest(t *testing.T, e *experiments.Experiment, val int) {
 	}
 	t.Cleanup(func() { *e = prev })
 }
+
+// Regression test for https://github.com/go-task/task/issues/2301.
+func TestTimestampMissingGlobOutput(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "Taskfile.yml"), []byte(`version: '3'
+method: timestamp
+tasks:
+  build:
+    sources: [Taskfile.yml]
+    generates:
+      - '*.out'
+      - exclude: ignored.out
+    cmds:
+      - defer: echo b > b.out
+      - echo built >> runs
+      - echo a > a.out
+      - echo ignored > ignored.out
+`), 0o600))
+
+	run := func(wantBuilds int) {
+		t.Helper()
+		e := task.NewExecutor(task.WithDir(dir))
+		require.NoError(t, e.Setup())
+		require.NoError(t, e.Run(t.Context(), &task.Call{Task: "build"}))
+		runs, err := os.ReadFile(filepath.Join(dir, "runs"))
+		require.NoError(t, err)
+		require.Equal(t, wantBuilds, strings.Count(string(runs), "built"))
+	}
+
+	run(1)
+	run(1)
+	require.NoError(t, os.Remove(filepath.Join(dir, "ignored.out")))
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "extra.out"), nil, 0o600))
+	run(1)
+
+	// The deferred output is absent until the first run finishes.
+	require.NoError(t, os.Remove(filepath.Join(dir, "b.out")))
+	dry := task.NewExecutor(task.WithDir(dir), task.WithDry(true))
+	require.NoError(t, dry.Setup())
+	require.NoError(t, dry.Run(t.Context(), &task.Call{Task: "build"}))
+	require.NoFileExists(t, filepath.Join(dir, "b.out"))
+	run(2)
+	require.FileExists(t, filepath.Join(dir, "b.out"))
+	run(2)
+
+	require.NoError(t, os.Remove(filepath.Join(dir, "a.out")))
+	run(3)
+	require.FileExists(t, filepath.Join(dir, "a.out"))
+	run(3)
+}
+
+func TestTimestampFailedGlobOutput(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "Taskfile.yml"), []byte(`version: '3'
+tasks:
+  build:
+    method: timestamp
+    sources: [Taskfile.yml]
+    generates: ['*.out']
+    cmds:
+      - echo a > a.out
+      - test -f ready
+      - echo b > b.out
+`), 0o600))
+
+	run := func() error {
+		t.Helper()
+		e := task.NewExecutor(task.WithDir(dir))
+		require.NoError(t, e.Setup())
+		return e.Run(t.Context(), &task.Call{Task: "build"})
+	}
+	require.Error(t, run())
+	require.FileExists(t, filepath.Join(dir, "a.out"))
+	require.NoFileExists(t, filepath.Join(dir, "b.out"))
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "ready"), nil, 0o600))
+	require.NoError(t, run())
+	require.FileExists(t, filepath.Join(dir, "b.out"))
+}

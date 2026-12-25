@@ -254,6 +254,19 @@ func (e *Executor) RunTask(ctx context.Context, call *Call) error {
 			e.Logger.Errf(logger.Red, "task: cannot make directory %q: %v\n", t.Dir, err)
 		}
 
+		// Register first so deferred commands finish before we collect outputs.
+		var completed bool
+		if len(t.Generates) > 0 {
+			defer func() {
+				if !completed {
+					return
+				}
+				if err := e.fingerprinter().RecordOutputs(t); err != nil {
+					e.Logger.VerboseErrf(logger.Yellow, "task: error recording outputs: %v\n", err)
+				}
+			}()
+		}
+
 		var deferredExitCode uint8
 
 		for i := range t.Cmds {
@@ -283,6 +296,7 @@ func (e *Executor) RunTask(ctx context.Context, call *Call) error {
 				return err
 			}
 		}
+		completed = true
 		e.Logger.VerboseErrf(logger.Magenta, "task: %q finished\n", call.Task)
 		return nil
 	}); err != nil {
